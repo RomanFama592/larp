@@ -660,6 +660,73 @@ impl Module {
         }
     }
 
+    /// An upper bound of the 32-bit integer `v` taken as unsigned (`u32::MAX` where nothing
+    /// tighter is known): from its constants, masks, shifts by constants, sums and products
+    /// that cannot wrap, selects, unsigned minima and maxima, and widenings of narrower
+    /// integers. [`Self::simplify`] drops an unsigned minimum with a constant at or above it
+    /// (the buffer offsets [`super::super::shader::Shader::op`] bounds below 2 GiB).
+    pub(crate) fn u32_max(&self, v: V, depth: u32) -> u64 {
+        const ALL: u64 = u32::MAX as u64;
+        if let Some((bits, k)) = self.int_k(v) {
+            return if bits == 32 { k } else { ALL };
+        }
+        let V::Inst(i) = v else { return ALL };
+        let Some(depth) = depth.checked_sub(1) else { return ALL };
+        let inst = &self.insts[i as usize];
+        if self.int_bits(inst.ty) != Some(32) {
+            return ALL;
+        }
+        let of = |x: V| self.u32_max(x, depth);
+        // A constant shift amount below the width (a larger one has no defined result).
+        let amount = |x: V| self.int_k(x).and_then(|(_, k)| (k < 32).then_some(k));
+        match &inst.op {
+            Op::Bin(op, a, b) => {
+                let (a, b) = (*a, *b);
+                match op {
+                    Bin::And => of(a).min(of(b)),
+                    // No bit above the highest either operand can have.
+                    Bin::Or | Bin::Xor => {
+                        let m = of(a) | of(b);
+                        if m == 0 { 0 } else { ALL >> (m.leading_zeros() - 32) }
+                    }
+                    Bin::Add => Some(of(a) + of(b)).filter(|&m| m <= ALL).unwrap_or(ALL),
+                    Bin::Mul => of(a).checked_mul(of(b)).filter(|&m| m <= ALL).unwrap_or(ALL),
+                    Bin::Shl => amount(b)
+                        .map(|k| of(a) << k)
+                        .filter(|&m| m <= ALL)
+                        .unwrap_or(ALL),
+                    Bin::LShr => amount(b).map_or(of(a), |k| of(a) >> k),
+                    // With the sign bit clear the arithmetic shift is the logical one.
+                    Bin::AShr if of(a) <= ALL >> 1 => amount(b).map_or(of(a), |k| of(a) >> k),
+                    Bin::UDiv => match self.int_k(b) {
+                        Some((_, k)) if k != 0 => of(a) / k,
+                        _ => ALL,
+                    },
+                    Bin::URem => match self.int_k(b) {
+                        Some((_, k)) if k != 0 => of(a).min(k - 1),
+                        _ => ALL,
+                    },
+                    _ => ALL,
+                }
+            }
+            Op::Select(_, t, f) => of(*t).max(of(*f)),
+            Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
+                Some(bits) if bits < 32 => (1u64 << bits) - 1,
+                _ => ALL,
+            },
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.i32" && args.len() == 3 =>
+            {
+                match self.int_k(args[0]) {
+                    Some((_, 40)) => of(args[1]).min(of(args[2])), // UMin
+                    Some((_, 39)) => of(args[1]).max(of(args[2])), // UMax
+                    _ => ALL,
+                }
+            }
+            _ => ALL,
+        }
+    }
+
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {
@@ -860,6 +927,21 @@ impl Module {
                         }
                         None
                     }
+                    _ => None,
+                }
+            }
+            // An unsigned minimum with a constant no value of the other operand exceeds is
+            // that operand.
+            Op::Call(f, ref args)
+                if args.len() == 3 && self.funcs[f as usize].name == "dx.op.binary.i32" =>
+            {
+                let (code, a, b) = (args[0], args[1], args[2]);
+                if self.int_k(code)?.1 != 40 {
+                    return None;
+                }
+                match (self.int_k(a), self.int_k(b)) {
+                    (_, Some((32, k))) if self.u32_max(a, 12) <= k => Some(a),
+                    (Some((32, k)), _) if self.u32_max(b, 12) <= k => Some(b),
                     _ => None,
                 }
             }
@@ -1891,5 +1973,160 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+
+    /// A module with `main`'s entry block, `dx.op.binary.i32` declared, and `n` opaque
+    /// 32-bit values (phis, whose bound is unknown).
+    fn bounds_module(n: usize) -> (Module, usize, V, Vec<V>) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let fty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(fty);
+        let binary = m.function("dx.op.binary.i32", fty, Some(Attr::ReadNone), false);
+        let b = m.new_block();
+        let inputs = (0..n).map(|_| m.phi(b, i32t)).collect();
+        (m, b, binary, inputs)
+    }
+
+    #[test]
+    fn u32_max_bounds_every_value_of_random_expressions() {
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..300 {
+            let (mut m, b, binary, inputs) = bounds_module(3);
+            // Each node: its value in the module, and how to evaluate it from the inputs.
+            #[derive(Clone)]
+            enum E {
+                In(usize),
+                K(u32),
+                Bin(Bin, usize, usize),
+                Min(usize, usize),
+                Max(usize, usize),
+                Sel(usize, usize, usize),
+                Zext8(usize),
+            }
+            let mut nodes: Vec<(V, E)> = inputs.iter().enumerate().map(|(n, &v)| (v, E::In(n))).collect();
+            let i8t = m.int(8);
+            let i32t = m.int(32);
+            for _ in 0..12 {
+                let pick = |r: u64, n: usize| (r % n as u64) as usize;
+                let (x, y) = (pick(next(), nodes.len()), pick(next(), nodes.len()));
+                let small = [0u32, 1, 2, 3, 4, 5, 7, 16, 31, 255, 0xffff, 0x7fff_ffc0, u32::MAX][pick(next(), 13)];
+                let e = match next() % 13 {
+                    0 => E::K(small),
+                    1 => E::Bin(Bin::And, x, y),
+                    2 => E::Bin(Bin::Or, x, y),
+                    3 => E::Bin(Bin::Xor, x, y),
+                    4 => E::Bin(Bin::Add, x, y),
+                    5 => E::Bin(Bin::Mul, x, y),
+                    6 => E::Bin(Bin::Shl, x, y),
+                    7 => E::Bin(Bin::LShr, x, y),
+                    8 => E::Bin(Bin::AShr, x, y),
+                    9 => E::Bin(Bin::URem, x, y),
+                    10 => E::Min(x, y),
+                    11 => E::Sel(x, x, y),
+                    _ => if next() % 2 == 0 { E::Max(x, y) } else { E::Zext8(x) },
+                };
+                let v = match &e {
+                    E::K(k) => m.i32(*k),
+                    E::Bin(op, a, c) => m.bin(b, *op, nodes[*a].0, nodes[*c].0),
+                    E::Min(a, c) | E::Max(a, c) => {
+                        let code = m.i32(if matches!(e, E::Min(..)) { 40 } else { 39 });
+                        m.call(b, binary, vec![code, nodes[*a].0, nodes[*c].0])
+                    }
+                    E::Sel(_, t, f) => {
+                        let c = m.bool(true);
+                        m.select(b, c, nodes[*t].0, nodes[*f].0)
+                    }
+                    E::Zext8(a) => {
+                        let t = m.cast(b, Cast::Trunc, nodes[*a].0, i8t);
+                        m.cast(b, Cast::ZExt, t, i32t)
+                    }
+                    E::In(_) => unreachable!(),
+                };
+                nodes.push((v, e));
+            }
+            // Evaluated as the host would; `None` where the result is not defined (a shift
+            // by 32 or more, a remainder by zero), which no bound has to cover.
+            fn eval(nodes: &[(V, E)], n: usize, ins: &[u32]) -> Option<u32> {
+                Some(match &nodes[n].1 {
+                    E::In(k) => ins[*k],
+                    E::K(k) => *k,
+                    E::Bin(op, a, c) => {
+                        let (x, y) = (eval(nodes, *a, ins)?, eval(nodes, *c, ins)?);
+                        match op {
+                            Bin::And => x & y,
+                            Bin::Or => x | y,
+                            Bin::Xor => x ^ y,
+                            Bin::Add => x.wrapping_add(y),
+                            Bin::Mul => x.wrapping_mul(y),
+                            Bin::Shl => x.checked_shl(y)?,
+                            Bin::LShr => x.checked_shr(y)?,
+                            Bin::AShr => (x as i32).checked_shr(y)? as u32,
+                            Bin::URem => x.checked_rem(y)?,
+                            _ => unreachable!(),
+                        }
+                    }
+                    E::Min(a, c) => eval(nodes, *a, ins)?.min(eval(nodes, *c, ins)?),
+                    E::Max(a, c) => eval(nodes, *a, ins)?.max(eval(nodes, *c, ins)?),
+                    E::Sel(_, t, _) => eval(nodes, *t, ins)?,
+                    E::Zext8(a) => eval(nodes, *a, ins)? & 0xff,
+                })
+            }
+            for n in 0..nodes.len() {
+                let bound = m.u32_max(nodes[n].0, 12);
+                for _ in 0..40 {
+                    let ins = [next() as u32, (next() % 64) as u32, [0, 1, u32::MAX, 0x8000_0000][(next() % 4) as usize]];
+                    if let Some(x) = eval(&nodes, n, &ins) {
+                        assert!(u64::from(x) <= bound, "value {x:#x} over bound {bound:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn umin_with_a_constant_over_the_bound_is_dropped() {
+        let (mut m, b, binary, inputs) = bounds_module(1);
+        let x = inputs[0];
+        let umin = m.i32(40);
+        let last = m.i32(0x7fff_ffc0);
+        // `((x + 800) >> 5) << 2`: at most 0x1fff_fffc (the sum may wrap; the shift bounds it).
+        let k800 = m.i32(800);
+        let (k5, k2) = (m.i32(5), m.i32(2));
+        let sum = m.bin(b, Bin::Add, x, k800);
+        let shifted = m.bin(b, Bin::LShr, sum, k5);
+        let offset = m.bin(b, Bin::Shl, shifted, k2);
+        let bounded = m.call(b, binary, vec![umin, offset, last]);
+        // The opaque value itself, and `x << 4`, can exceed it: those stay.
+        let raw = m.call(b, binary, vec![umin, x, last]);
+        let k4 = m.i32(4);
+        let wide = m.bin(b, Bin::Shl, x, k4);
+        let wide = m.call(b, binary, vec![umin, wide, last]);
+        // Constant first: the same.
+        let masked = m.bin(b, Bin::And, x, last);
+        let flipped = m.call(b, binary, vec![umin, last, masked]);
+        let mut changed = false;
+        let simplified = |m: &mut Module, v: V, changed: &mut bool| {
+            let V::Inst(i) = v else { unreachable!() };
+            m.simplify(i, changed)
+        };
+        assert_eq!(simplified(&mut m, bounded, &mut changed), Some(offset));
+        assert_eq!(simplified(&mut m, raw, &mut changed), None);
+        assert_eq!(simplified(&mut m, wide, &mut changed), None);
+        assert_eq!(simplified(&mut m, flipped, &mut changed), Some(masked));
+        // An unsigned maximum is left alone.
+        let umax = m.i32(39);
+        let max = m.call(b, binary, vec![umax, offset, last]);
+        assert_eq!(simplified(&mut m, max, &mut changed), None);
     }
 }
