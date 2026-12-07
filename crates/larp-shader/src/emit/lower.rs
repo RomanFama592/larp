@@ -5003,9 +5003,19 @@ impl<'a> Lower<'a> {
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
+    ///
+    /// Where one operand is a constant whose magnitude bits are not all zero,
+    /// the two are never both zero, and the result is FMax's/FMin's own: the
+    /// test for two zeros (made on the bits) is false whatever the other
+    /// operand is, so the select after it decides nothing and is left out. A
+    /// denormal or NaN constant counts: its bits are not zero. Exact (the
+    /// same bits with it as without); after Darner's `DARNER_MINMAX_NONZERO`.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if nonzero_float_k(&self.s.m, a) || nonzero_float_k(&self.s.m, b) {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5172,6 +5182,9 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        if let Some(r) = self.med3_clamp(a, b, third) {
+            return r;
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -5183,6 +5196,36 @@ impl<'a> Lower<'a> {
         let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
         let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
         self.s.m.select(c, nan, least, median)
+    }
+
+    /// The median of one value `x` and two constants (the clamp of `x` to a
+    /// range), when two of the three operands are constants that are normal
+    /// numbers or infinities; `None` otherwise. With `lo` the lesser and `hi`
+    /// the greater of the constants, the median of the three is
+    /// `min(max(x, lo), hi)` for every `x` that is no NaN: the median is the
+    /// middle one of three values in one order, and the host's maximum and
+    /// minimum are selections of one of their operands. A NaN `x` gives the
+    /// least of the three, `lo`, as the general form does: the maximum of a
+    /// NaN and `lo` is `lo` (the host's maximum skips a NaN), and `lo` is not
+    /// above `hi`.
+    ///
+    /// Exact on every host, because no two values of the three can differ
+    /// only in a way a host decides on its own: a bound that is a zero is left
+    /// to the general form (a host's maximum of -0 and +0 is its own), and so
+    /// is a denormal bound (what a host makes of a denormal is its own too).
+    /// After Darner's `DARNER_MED3_CLAMP` (`emit/lower/minmax.rs`).
+    fn med3_clamp(&mut self, a: V, b: V, third: V) -> Option<V> {
+        let k = [a, b, third].map(|v| self.s.m.float_k(v).map(f32::to_bits));
+        let (x, c1, c2) = match k {
+            [None, Some(p), Some(q)] => (a, p, q),
+            [Some(p), None, Some(q)] => (b, p, q),
+            [Some(p), Some(q), None] => (third, p, q),
+            _ => return None,
+        };
+        let (lo, hi) = clamp_bounds(c1, c2)?;
+        let (lo, hi) = (self.s.m.f32(lo), self.s.m.f32(hi));
+        let t = self.binary(35, x, lo);
+        Some(self.binary(36, t, hi))
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -15799,5 +15842,150 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+/// Whether `v` is a 32-bit float constant whose magnitude bits are not all
+/// zero (a denormal or a NaN counts): such an operand of a maximum or minimum
+/// is never one of two zeros (`Lower::max_min`).
+fn nonzero_float_k(m: &super::bitcode::Module, v: V) -> bool {
+    m.float_k(v).is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0)
+}
+
+/// The bounds of a median of a value and the two constants `c1` and `c2`
+/// (their bits) taken as a clamp, the lesser first, when both are normal
+/// numbers or infinities (no NaN, no zero, no denormal); `None` otherwise
+/// (`Lower::med3_clamp`).
+fn clamp_bounds(c1: u32, c2: u32) -> Option<(u32, u32)> {
+    // A NaN, or a zero or denormal (exponent 0).
+    let odd = |k: u32| k & 0x7FFF_FFFF > 0x7F80_0000 || k & 0x7F80_0000 == 0;
+    if odd(c1) || odd(c2) {
+        return None;
+    }
+    // The order of the floats that are no NaN, as an integer's.
+    let key = |k: u32| if k & 0x8000_0000 != 0 { !k } else { k | 0x8000_0000 };
+    Some(if key(c1) <= key(c2) { (c1, c2) } else { (c2, c1) })
+}
+
+#[cfg(test)]
+mod exact_rewrites {
+    use super::{clamp_bounds, nonzero_float_k};
+    use crate::emit::bitcode::Module;
+
+    /// The values that decide the forms apart: zeros of both signs,
+    /// denormals, normals, infinities and NaNs.
+    fn edge_values() -> Vec<f32> {
+        let mut v = vec![
+            0.0,
+            -0.0,
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            1e-30,
+            0.25,
+            -0.25,
+            0.5,
+            1.0,
+            -1.0,
+            1.5,
+            2.0,
+            100.0,
+            -1e30,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0xFFC0_0000),
+            f32::from_bits(0x7F80_0001),
+        ];
+        for i in -40..=40 {
+            v.push(i as f32 * 0.37);
+        }
+        v
+    }
+
+    /// The host's FMax/FMin (`binary.f32` 35/36): the number where one
+    /// operand is a NaN, as Rust's `max`/`min`.
+    fn fmax(a: f32, b: f32) -> f32 {
+        a.max(b)
+    }
+    fn fmin(a: f32, b: f32) -> f32 {
+        a.min(b)
+    }
+
+    /// The general form of `Lower::med3`, run on the CPU.
+    fn med3_general(a: f32, b: f32, c: f32) -> f32 {
+        let lo = fmin(a, b);
+        let hi = fmax(a, b);
+        let t = fmin(hi, c);
+        let median = fmax(lo, t);
+        let least = fmin(lo, c);
+        if a.is_nan() || b.is_nan() || c.is_nan() { least } else { median }
+    }
+
+    #[test]
+    fn med3_clamp_is_exact_for_its_bounds() {
+        let values = edge_values();
+        let mut checked = 0u32;
+        for &c1 in &values {
+            for &c2 in &values {
+                let Some((lo, hi)) = clamp_bounds(c1.to_bits(), c2.to_bits()) else {
+                    continue;
+                };
+                let (lo, hi) = (f32::from_bits(lo), f32::from_bits(hi));
+                for &x in &values {
+                    let clamp = fmin(fmax(x, lo), hi);
+                    // Every place of the variable among the three operands.
+                    for general in [med3_general(x, c1, c2), med3_general(c1, x, c2), med3_general(c1, c2, x)] {
+                        assert_eq!(
+                            clamp.to_bits(),
+                            general.to_bits(),
+                            "x={x:e} c1={c1:e} c2={c2:e}: clamp {clamp:e}, general {general:e}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 100_000, "only {checked} cases");
+    }
+
+    #[test]
+    fn clamp_bounds_leaves_zeros_denormals_and_nans() {
+        let one = 1.0f32.to_bits();
+        for odd in [0.0f32, -0.0, f32::from_bits(1), f32::from_bits(0x8000_0001), f32::NAN] {
+            assert_eq!(clamp_bounds(odd.to_bits(), one), None, "{odd:e}");
+            assert_eq!(clamp_bounds(one, odd.to_bits()), None, "{odd:e}");
+        }
+        let (a, b) = (2.0f32.to_bits(), (-3.0f32).to_bits());
+        assert_eq!(clamp_bounds(a, b), Some((b, a)));
+        assert_eq!(clamp_bounds(b, a), Some((b, a)));
+        let inf = f32::INFINITY.to_bits();
+        assert_eq!(clamp_bounds(inf, a), Some((a, inf)));
+    }
+
+    #[test]
+    fn max_min_skips_the_zero_test_only_for_nonzero_constants() {
+        // With a constant whose magnitude bits are not zero, the two operands
+        // are never both zeros, so the select on the zero test never fires.
+        for &k in &edge_values() {
+            if k.to_bits() & 0x7FFF_FFFF == 0 {
+                continue;
+            }
+            for &x in &edge_values() {
+                assert_ne!((x.to_bits() | k.to_bits()) & 0x7FFF_FFFF, 0, "x={x:e} k={k:e}");
+            }
+        }
+        let mut m = Module::default();
+        let (zero, neg_zero, tiny, one) =
+            (m.f32(0), m.f32(0x8000_0000), m.f32(1), m.f32(1.0f32.to_bits()));
+        assert!(!nonzero_float_k(&m, zero));
+        assert!(!nonzero_float_k(&m, neg_zero));
+        assert!(nonzero_float_k(&m, tiny));
+        assert!(nonzero_float_k(&m, one));
+        let as_int = m.i32(0x3F80_0000);
+        assert!(!nonzero_float_k(&m, as_int), "an integer constant is no float");
     }
 }
