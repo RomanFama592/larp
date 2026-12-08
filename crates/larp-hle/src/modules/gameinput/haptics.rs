@@ -33,7 +33,7 @@
 //! pad's reader takes the ring instead ([`bt_take`]) and sends it as HID
 //! reports (`super::bt_haptics`), unless a pad on USB is playing it.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -86,6 +86,11 @@ static USB_PLAYING: AtomicBool = AtomicBool::new(false);
 /// Bluetooth pads taking the ring ([`bt_attach`]): the player, looking for
 /// a USB endpoint, then does not empty it.
 static BT_SINKS: AtomicUsize = AtomicUsize::new(0);
+/// The Bluetooth pad that streams the ring ([`bt_plays`]), by its
+/// [`bt_id`]; 0 while none does. One pad takes it all: two taking turns
+/// would each get half the frames.
+static BT_OWNER: AtomicU64 = AtomicU64::new(0);
+static BT_NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
 
@@ -378,8 +383,31 @@ pub(super) fn bt_attach() {
     BT_SINKS.fetch_add(1, Ordering::AcqRel);
 }
 
-pub(super) fn bt_detach() {
+/// The Bluetooth pad `id` stops taking the ring, and gives up the stream
+/// if it had it.
+pub(super) fn bt_detach(id: u64) {
     let _ = BT_SINKS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    let _ = BT_OWNER.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// A new id for a Bluetooth pad's connection (never 0).
+pub(super) fn bt_id() -> u64 {
+    BT_NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Whether the Bluetooth pad `id` streams the ring now: [`bt_enabled`], no
+/// USB pad is playing it, and no other Bluetooth pad has the stream (the
+/// first to ask takes it). A pad that does not stream keeps its own rumble.
+pub(super) fn bt_plays(id: u64) -> bool {
+    bt_enabled() && !USB_PLAYING.load(Ordering::Acquire) && take_turn(&BT_OWNER, id)
+}
+
+/// Whether `id` holds `owner`, taking it when no one does.
+fn take_turn(owner: &AtomicU64, id: u64) -> bool {
+    match owner.compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => true,
+        Err(held) => held == id,
+    }
 }
 
 /// Takes up to `out.len()` frames of the submix for a Bluetooth pad (after
@@ -1005,5 +1033,18 @@ mod tests {
         set_gain_db(f32::NAN);
         set_gain_db(f32::INFINITY);
         assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
+    }
+
+    #[test]
+    fn one_bluetooth_pad_takes_the_stream_until_it_lets_go() {
+        let owner = AtomicU64::new(0);
+        assert!(take_turn(&owner, 7), "the first pad takes it");
+        assert!(take_turn(&owner, 7), "and keeps it");
+        assert!(!take_turn(&owner, 9), "a second pad does not share it");
+        let _ = owner.compare_exchange(7, 0, Ordering::AcqRel, Ordering::Acquire);
+        assert!(
+            take_turn(&owner, 9),
+            "the second takes it once the first lets go"
+        );
     }
 }

@@ -1219,6 +1219,8 @@ mod host {
         /// The motor speeds the title wants, low in the high half.
         rumble: std::sync::atomic::AtomicU32,
         stop: std::sync::atomic::AtomicBool,
+        /// This connection's id for the stream (`haptics::bt_plays`).
+        id: u64,
     }
 
     impl BtShared {
@@ -1264,7 +1266,7 @@ mod host {
                 // Fell behind (a write that waited): start the beat again.
                 next = now;
             }
-            if !haptics::bt_enabled() {
+            if !haptics::bt_plays(shared.id) {
                 // The reader sends the rumble in its own reports meanwhile.
                 quiet = bt::TAIL_REPORTS;
                 synth = bt::RumbleSynth::new();
@@ -1308,7 +1310,7 @@ mod host {
                 failed += 1;
             }
         }
-        haptics::bt_detach();
+        haptics::bt_detach(shared.id);
         // SAFETY: ours, and no write uses it any more.
         unsafe { CloseHandle(event) };
         if announced || failed > 0 {
@@ -1833,7 +1835,12 @@ mod host {
             && reports.output >= super::super::bt_haptics::REPORT_LEN
             && !wrote.is_null()
             && super::super::haptics::is_hooked())
-        .then(|| std::sync::Arc::new(BtShared::default()));
+        .then(|| {
+            std::sync::Arc::new(BtShared {
+                id: super::super::haptics::bt_id(),
+                ..BtShared::default()
+            })
+        });
         let bt_thread = bt.as_ref().and_then(|shared| {
             let (shared, raw, len) = (shared.clone(), handle as usize, reports.output);
             std::thread::Builder::new()
@@ -1844,7 +1851,10 @@ mod host {
         });
         let bt = if bt_thread.is_some() { bt } else { None };
         // Whether the pad's reports leave the actuators to the stream now.
-        let audio = || bt.as_deref().filter(|_| super::super::haptics::bt_enabled());
+        let audio = || {
+            bt.as_deref()
+                .filter(|s| super::super::haptics::bt_plays(s.id))
+        };
         let mut sent_audio = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
