@@ -168,6 +168,19 @@ enum Command {
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
+    /// Play haptics clips recorded in play (`LARP_HAPTICS_RECORD`) and
+    /// calibration signals on a DualSense (USB or Bluetooth), without the
+    /// title: its haptic sounds, rumble and trigger effects, through the same
+    /// path as in play.
+    #[cfg(windows)]
+    HapticsTest {
+        /// Clips (`.wav`, with their `.txt`) or folders to look in.
+        paths: Vec<PathBuf>,
+        /// The haptic sounds' gain; else `LARP_HAPTICS_GAIN_DB`, else the
+        /// F10 menu's, else +8 dB.
+        #[arg(long, value_name = "DB", allow_negative_numbers = true)]
+        gain_db: Option<f32>,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -293,6 +306,10 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        #[cfg(windows)]
+        Command::HapticsTest { paths, gain_db } => {
+            larp_hle::modules::gameinput::haptics_test(&paths, gain_db).map_err(anyhow::Error::msg)
+        }
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);

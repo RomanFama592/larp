@@ -25,9 +25,16 @@
 //! audio to the controller) and +20 dB on the PS5 (`Haptics_PS5_Gain`); the
 //! Xbox build applies neither. The default is +8 dB: in play the group peaks
 //! around -5 dBFS, so +14 clips the loudest events, and +8 felt right on a
-//! wired pad. `LARP_HAPTICS_GAIN_DB` overrides it. `LARP_HAPTICS_LOG=1`
+//! wired pad. `LARP_HAPTICS_GAIN_DB` overrides it. After the gain the
+//! sounds go through [`Dynamics`], which raise the light ones the actuators
+//! would otherwise barely move with (`LARP_HAPTICS_DYNAMICS=0` turns that
+//! off). `LARP_HAPTICS_LOG=1`
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
+//!
+//! Over Bluetooth Windows makes no audio endpoint for the pad: there the
+//! pad's reader takes the ring instead ([`bt_take`]) and sends it as HID
+//! reports (`super::bt_haptics`), unless a pad on USB is playing it.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(windows)]
@@ -76,6 +83,12 @@ static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
+/// Set while the WASAPI player plays on a USB pad's endpoint: Bluetooth
+/// pads then leave the ring to it.
+static USB_PLAYING: AtomicBool = AtomicBool::new(false);
+/// Bluetooth pads taking the ring ([`bt_attach`]): the player, looking for
+/// a USB endpoint, then does not empty it.
+static BT_SINKS: AtomicUsize = AtomicUsize::new(0);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
 
@@ -196,6 +209,91 @@ fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) 
     }
 }
 
+/// The level the dynamics pull the loudest sounds to, in dBFS.
+const DYN_TOP_DB: f32 = -3.0;
+/// Below the top, the level's distance to it is divided by this.
+const DYN_RATIO: f32 = 2.0;
+/// The most a quiet sound is raised.
+const DYN_MAX_BOOST_DB: f32 = 18.0;
+/// Below the floor nothing is raised (reverb tails, rounding noise); between
+/// it and the gate the boost fades in.
+const DYN_FLOOR_DB: f32 = -72.0;
+const DYN_GATE_DB: f32 = -60.0;
+/// How fast the level follows the sound, up and down.
+const DYN_ATTACK_MS: f32 = 1.0;
+const DYN_RELEASE_MS: f32 = 150.0;
+/// Frames between gain updates.
+const DYN_STEP: u32 = 16;
+/// Above this a sample is bent toward full scale instead of cut off.
+const SOFT_KNEE: f32 = 0.8;
+
+/// Whether the dynamics run (`LARP_HAPTICS_DYNAMICS=0` turns them off).
+static DYNAMICS: AtomicBool = AtomicBool::new(true);
+
+/// The haptic sounds' dynamics, after the gain: the title mixes them for
+/// the PS5 with a wide range (in play the light ones sit 30 to 60 dB under
+/// the loud ones), and the actuators barely move below about -30 dBFS, so a
+/// light sound is lost. Quiet sounds are raised (2:1 toward -3 dBFS, at most
+/// +18 dB), the loudest are pulled down to -3 dBFS, and what still goes over
+/// is bent softly into full scale ([`soft_clip`]).
+pub(super) struct Dynamics {
+    env: f32,
+    gain: f32,
+    count: u32,
+    on: bool,
+}
+
+impl Dynamics {
+    pub(super) fn new() -> Self {
+        Self {
+            env: 0.0,
+            gain: 1.0,
+            count: 0,
+            on: DYNAMICS.load(Ordering::Relaxed),
+        }
+    }
+
+    /// One 48 kHz frame, after the gain.
+    pub(super) fn process(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        if !self.on {
+            return [soft_clip(frame[0]), soft_clip(frame[1])];
+        }
+        let level = frame[0].abs().max(frame[1].abs());
+        let ms = if level > self.env { DYN_ATTACK_MS } else { DYN_RELEASE_MS };
+        self.env += (level - self.env) * (1.0 - (-1000.0 / (ms * RATE as f32)).exp());
+        if self.count == 0 {
+            self.gain = dynamics_gain(self.env);
+        }
+        self.count = (self.count + 1) % DYN_STEP;
+        [soft_clip(frame[0] * self.gain), soft_clip(frame[1] * self.gain)]
+    }
+}
+
+/// The dynamics' gain (linear) for a sound at level `env` (linear).
+fn dynamics_gain(env: f32) -> f32 {
+    let db = 20.0 * env.max(1e-9).log10();
+    let mut gain_db = if db < DYN_TOP_DB {
+        ((DYN_TOP_DB - db) * (1.0 - 1.0 / DYN_RATIO)).min(DYN_MAX_BOOST_DB)
+    } else {
+        DYN_TOP_DB - db
+    };
+    if gain_db > 0.0 && db < DYN_GATE_DB {
+        gain_db *= ((db - DYN_FLOOR_DB) / (DYN_GATE_DB - DYN_FLOOR_DB)).clamp(0.0, 1.0);
+    }
+    10f32.powf(gain_db / 20.0)
+}
+
+/// `x` as is up to [`SOFT_KNEE`], then bent so it reaches full scale only
+/// at infinity.
+pub(super) fn soft_clip(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= SOFT_KNEE {
+        return x;
+    }
+    let room = 1.0 - SOFT_KNEE;
+    (SOFT_KNEE + room * ((a - SOFT_KNEE) / room).tanh()).copysign(x)
+}
+
 fn gain_from_env() -> f32 {
     let db = std::env::var("LARP_HAPTICS_GAIN_DB")
         .ok()
@@ -275,6 +373,40 @@ unsafe fn take(group: usize) {
         if let Some(ring) = lock().as_mut() {
             ring.push(left, right);
         }
+        super::haptics_lab::record_frame(left, right);
+    }
+}
+
+/// Whether the dynamics are on (`LARP_HAPTICS_DYNAMICS`, default on).
+fn dynamics_from_env() -> bool {
+    std::env::var("LARP_HAPTICS_DYNAMICS").map_or(true, |v| v.trim() != "0")
+}
+
+/// Whether [`Dynamics`] run.
+pub(super) fn dynamics_on() -> bool {
+    DYNAMICS.load(Ordering::Relaxed)
+}
+
+/// Turns the haptics on without the title, for the haptics lab: the player
+/// starts (it finds a USB pad's endpoint as in play) and Bluetooth pads
+/// opened from now on stream the ring. `gain_db` as `LARP_HAPTICS_GAIN_DB`.
+#[cfg(windows)]
+pub(super) fn start_for_lab(gain_db: f32) {
+    LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
+    set_gain_db(gain_db);
+    DYNAMICS.store(dynamics_from_env(), Ordering::Relaxed);
+    HOOKED.store(true, Ordering::Release);
+    start_player();
+}
+
+/// A mixer frame (`FRAME` samples a side) into the ring, as the mixer hook
+/// puts the title's (for the haptics lab).
+#[cfg(windows)]
+pub(super) fn feed(left: &[f32], right: &[f32]) {
+    if ACTIVE.load(Ordering::Acquire)
+        && let Some(ring) = lock().as_mut()
+    {
+        ring.push(left, right);
     }
 }
 
@@ -353,6 +485,45 @@ pub(super) fn on_playstation_connected() {
     }
 }
 
+/// Whether a Bluetooth pad should stream the ring now: the hook is in,
+/// capture is on (`LARP_DS_HAPTICS`, the F10 menu) and the game is not
+/// closing.
+pub(super) fn bt_enabled() -> bool {
+    HOOKED.load(Ordering::Acquire)
+        && ACTIVE.load(Ordering::Acquire)
+        && !LIVE_DISABLED.load(Ordering::Acquire)
+        && !STOPPING.load(Ordering::Acquire)
+}
+
+/// A Bluetooth pad starts taking the ring; [`bt_detach`] when it stops.
+pub(super) fn bt_attach() {
+    BT_SINKS.fetch_add(1, Ordering::AcqRel);
+}
+
+pub(super) fn bt_detach() {
+    let _ = BT_SINKS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+}
+
+/// Takes up to `out.len()` frames of the submix for a Bluetooth pad (after
+/// dropping all but the newest [`BACKLOG`]); none while the USB player
+/// plays them.
+pub(super) fn bt_take(out: &mut [[f32; 2]]) -> usize {
+    if USB_PLAYING.load(Ordering::Acquire) {
+        return 0;
+    }
+    let mut guard = lock();
+    let Some(ring) = guard.as_mut() else {
+        return 0;
+    };
+    ring.trim(BACKLOG);
+    ring.pop_into(out)
+}
+
+/// The haptic sounds' gain (`LARP_HAPTICS_GAIN_DB`, the F10 menu), linear.
+pub(super) fn gain() -> f32 {
+    f32::from_bits(GAIN.load(Ordering::Relaxed))
+}
+
 /// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
 pub(super) fn set_gain_db(db: f32) {
     if !db.is_finite() {
@@ -415,6 +586,7 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
 /// Safe and idempotent when called repeatedly or when haptics was never started.
 #[cfg(windows)]
 pub(super) fn stop() {
+    super::haptics_lab::flush_recorder();
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
     if let Some(ring) = lock().as_mut() {
@@ -500,6 +672,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         );
     }
     GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
+    DYNAMICS.store(dynamics_from_env(), Ordering::Relaxed);
+    super::haptics_lab::start_recorder_from_env();
     TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
     let mut patch = [0x90u8; OUTPUT_PROLOGUE.len()];
@@ -535,7 +709,9 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
+    use super::{
+        BACKLOG, BT_SINKS, Dynamics, GAIN, LOG, RATE, STOPPING, USB_PLAYING, interleave, lock,
+    };
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -595,7 +771,10 @@ mod player {
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
             }
-            if let Some(ring) = lock().as_mut() {
+            // A Bluetooth pad may be taking the ring meanwhile.
+            if BT_SINKS.load(Ordering::Acquire) == 0
+                && let Some(ring) = lock().as_mut()
+            {
                 ring.clear();
             }
             if STOPPING.load(Ordering::Acquire) {
@@ -722,6 +901,15 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            // Bluetooth pads leave the ring to this endpoint until it stops.
+            struct Playing;
+            impl Drop for Playing {
+                fn drop(&mut self) {
+                    USB_PLAYING.store(false, Ordering::Release);
+                }
+            }
+            USB_PLAYING.store(true, Ordering::Release);
+            let _playing = Playing;
             tracing::info!(
                 name,
                 channels,
@@ -733,6 +921,7 @@ mod player {
             let target = TARGET_FRAMES.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
+            let mut dynamics = Dynamics::new();
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
             while !STOPPING.load(Ordering::Acquire) {
@@ -765,8 +954,11 @@ mod player {
                 if got > 0 {
                     let data = render.GetBuffer(got as u32)?;
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                    for f in &mut frames[..got] {
+                        *f = dynamics.process([f[0] * gain, f[1] * gain]);
+                    }
                     let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, channels, out);
+                    interleave(&frames[..got], 1.0, channels, out);
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -850,6 +1042,47 @@ mod tests {
         let mut out = [9.0f32; 4];
         interleave(&[[0.1, 0.2], [0.3, 0.4]], 1.0, 2, &mut out);
         assert_eq!(out, [0.0; 4]);
+    }
+
+    /// The steady peak `Dynamics` leaves a 100 Hz tone of `amplitude` at.
+    fn settled_peak(amplitude: f32) -> f32 {
+        let mut d = Dynamics::new();
+        d.on = true;
+        let mut peak = 0f32;
+        for n in 0..48_000 {
+            let s = amplitude * (2.0 * std::f32::consts::PI * 100.0 * n as f32 / 48_000.0).sin();
+            let [l, r] = d.process([s, -s]);
+            assert!((l + r).abs() < 1e-6);
+            if n >= 24_000 {
+                peak = peak.max(l.abs());
+            }
+        }
+        peak
+    }
+
+    #[test]
+    fn dynamics_raise_light_sounds_and_tame_loud_ones() {
+        let db = |x: f32| 20.0 * x.log10();
+        // -40 dBFS: raised by the most, 18 dB.
+        assert!((db(settled_peak(0.01)) - -22.0).abs() < 1.0, "{}", db(settled_peak(0.01)));
+        // -21 dBFS: raised 9 dB, halfway to -3.
+        assert!((db(settled_peak(0.0891)) - -12.0).abs() < 1.0);
+        // Over full scale: down near -3 dBFS, and never past it.
+        let loud = settled_peak(4.0);
+        assert!(loud < 1.0 && db(loud) > -4.0, "{loud}");
+        // Under the floor: left alone.
+        assert!((db(settled_peak(0.0002)) - db(0.0002)).abs() < 0.5);
+        // The order stays: a louder sound stays louder.
+        assert!(settled_peak(0.3) > settled_peak(0.05));
+    }
+
+    #[test]
+    fn soft_clip_bends_only_near_full_scale() {
+        assert_eq!(soft_clip(0.5), 0.5);
+        assert_eq!(soft_clip(-0.8), -0.8);
+        assert!(soft_clip(1.0) > 0.9 && soft_clip(1.0) < 1.0);
+        assert!(soft_clip(-100.0) >= -1.0);
+        assert!(soft_clip(0.9) < soft_clip(1.2));
     }
 
     #[cfg(windows)]

@@ -25,7 +25,9 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod bt_haptics;
 mod haptics;
+mod haptics_lab;
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -119,6 +121,14 @@ pub fn dualsense_haptics_live() -> bool {
     {
         false
     }
+}
+
+/// `larp haptics-test`: plays recorded haptics clips (`LARP_HAPTICS_RECORD`)
+/// under `paths`, and calibration signals, on a PlayStation pad without the
+/// title, through the same path as in play.
+#[cfg(windows)]
+pub fn haptics_test(paths: &[std::path::PathBuf], gain_db: Option<f32>) -> Result<(), String> {
+    haptics_lab::run(paths, gain_db)
 }
 
 /// Updates the USB PadHaptics actuator gain live in dB from the F10 menu.
