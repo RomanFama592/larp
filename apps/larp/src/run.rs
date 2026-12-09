@@ -23,10 +23,28 @@ pub fn run(
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
-    let original_hash = prepared.original_hash.clone();
-    let hash = prepared.original_hash.to_hex();
-    let build = larp_game::identify(&hash);
+    let file_hash = prepared.original_hash.to_hex();
+    let (build, viper) = match larp_game::identify(&file_hash) {
+        Some(build) => (Some(build), false),
+        None => {
+            let names = prepared.info.sections.iter().map(|s| s.name.as_str());
+            match larp_game::identify_viper(prepared.info.timestamp, names) {
+                Some(build) => (Some(build), true),
+                None => (None, false),
+            }
+        }
+    };
+    // The build's own hash picks its hooks, also for a copy VIper patched;
+    // the prepared image's cache file keeps the file's own hash.
+    let hash = build.map_or_else(|| file_hash.to_string(), |b| b.blake3.to_owned());
+    let original_hash = blake3::Hash::from_hex(&hash).unwrap_or(prepared.original_hash);
     match build {
+        Some(build) if viper => {
+            println!(
+                "build          {} ({hash}), patched by VIper (file {file_hash})",
+                build.label
+            )
+        }
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
