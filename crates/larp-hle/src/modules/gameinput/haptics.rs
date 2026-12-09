@@ -632,10 +632,10 @@ mod player {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Foundation::{E_POINTER, PROPERTYKEY};
     use windows::Win32::Media::Audio::{
-        AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IAudioRenderClient, IMMDevice,
-        IMMDeviceEnumerator, MMDeviceEnumerator, eRender,
+        AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient,
+        IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eRender,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::{
@@ -670,10 +670,10 @@ mod player {
             let before_probe = super::wake_seq();
             // SAFETY: COM calls with parameters built here.
             match unsafe { find() } {
-                Ok(Some((device, name))) => {
+                Ok(Some((opened, name))) => {
                     announced = false;
                     // SAFETY: as above.
-                    if let Err(e) = unsafe { play(&device, &name) } {
+                    if let Err(e) = unsafe { stream(&opened, &name) } {
                         if !STOPPING.load(Ordering::Acquire) {
                             tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
                         }
@@ -681,7 +681,7 @@ mod player {
                 }
                 Ok(None) if !announced => {
                     tracing::warn!(
-                        "haptics: no 4-channel DualSense audio endpoint (connect it by USB); looking again every few seconds"
+                        "haptics: no 4-channel DualSense audio endpoint that starts (connect it by USB); looking again every few seconds"
                     );
                     announced = true;
                 }
@@ -706,13 +706,22 @@ mod player {
         name.contains("DualSense") || name.contains("Wireless Controller")
     }
 
-    /// Picks the first matching DualSense candidate whose probed channel count
-    /// is 4, skipping non-DualSense endpoints and any candidate whose probe
-    /// fails (e.g. a stale or asleep Bluetooth "Wireless Controller" endpoint).
-    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
+    /// Starts the first DualSense candidate whose probed channel count is 4
+    /// and whose start succeeds. Non-DualSense endpoints are passed over, and
+    /// so is any candidate whose probe fails or reports another channel count,
+    /// or whose start fails (e.g. a stale or asleep Bluetooth "Wireless
+    /// Controller" endpoint that still reports a 4-channel format): the next
+    /// 4-channel candidate is tried in the same pass, so a failing first one
+    /// cannot hide a working one behind it.
+    pub(super) fn select_endpoint<D, S, E, I, P, T>(
+        candidates: I,
+        mut probe_channels: P,
+        mut start: T,
+    ) -> Option<(S, String)>
     where
         I: IntoIterator<Item = (D, String)>,
-        F: FnMut(&D, &str) -> Result<u16, E>,
+        P: FnMut(&D, &str) -> Result<u16, E>,
+        T: FnMut(&D, &str) -> Result<S, E>,
         E: std::fmt::Display,
     {
         for (device, name) in candidates {
@@ -720,7 +729,12 @@ mod player {
                 continue;
             }
             match probe_channels(&device, &name) {
-                Ok(4) => return Some((device, name)),
+                Ok(4) => match start(&device, &name) {
+                    Ok(started) => return Some((started, name)),
+                    Err(error) => {
+                        tracing::debug!(name, %error, "haptics: skipping controller endpoint that did not start");
+                    }
+                },
                 Ok(channels) => {
                     tracing::debug!(name, channels, "haptics: skipping non-4-channel controller endpoint");
                 }
@@ -732,8 +746,9 @@ mod player {
         None
     }
 
-    /// The controller's endpoint: a render endpoint by its name, with 4 channels.
-    unsafe fn find() -> windows::core::Result<Option<(IMMDevice, String)>> {
+    /// The controller's endpoint, started: a render endpoint by its name, with
+    /// 4 channels, the first of them whose stream starts.
+    unsafe fn find() -> windows::core::Result<Option<(Opened, String)>> {
         // SAFETY: COM calls with parameters built here; the property and the
         // mix format are read, then freed.
         unsafe {
@@ -761,28 +776,45 @@ mod player {
                 let _ = PropVariantClear(&mut value);
                 candidates.push((device, name));
             }
-            Ok(select_endpoint(candidates, |device, _| {
-                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                let format = client.GetMixFormat()?;
-                if format.is_null() {
-                    return Ok(0);
-                }
-                let channels = (*format).nChannels;
-                CoTaskMemFree(Some(format as *const _));
-                Ok::<u16, windows::core::Error>(channels)
-            }))
+            Ok(select_endpoint(
+                candidates,
+                |device, _| {
+                    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                    let format = client.GetMixFormat()?;
+                    if format.is_null() {
+                        return Ok(0);
+                    }
+                    let channels = (*format).nChannels;
+                    CoTaskMemFree(Some(format as *const _));
+                    Ok::<u16, windows::core::Error>(channels)
+                },
+                |device, name| open(device, name),
+            ))
         }
     }
 
-    unsafe fn play(device: &IMMDevice, name: &str) -> windows::core::Result<()> {
-        // SAFETY: COM calls with parameters built here; the render buffer is
-        // written only between `GetBuffer` and `ReleaseBuffer`.
+    /// A controller endpoint whose shared-mode stream has started.
+    struct Opened {
+        client: IAudioClient,
+        render: IAudioRenderClient,
+        size: u32,
+        channels: usize,
+        float: bool,
+        rate: u32,
+        bits: u16,
+    }
+
+    /// Initializes and starts the endpoint's stream in its mix format; an error
+    /// if any step fails or the format is one this player does not write.
+    unsafe fn open(device: &IMMDevice, name: &str) -> windows::core::Result<Opened> {
+        // SAFETY: COM calls with parameters built here; the mix format is read,
+        // then freed.
         unsafe {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
             if format.is_null() {
-                tracing::warn!(name, "haptics: controller returned null mix format; retrying");
-                return Ok(());
+                tracing::warn!(name, "haptics: controller returned null mix format");
+                return Err(E_POINTER.into());
             }
             let f = *format;
             let float = f.wFormatTag == FLOAT_TAG
@@ -803,11 +835,12 @@ mod player {
             result?;
             if !(float && bits == 32 || !float && bits == 16) {
                 tracing::warn!(
+                    name,
                     bits,
                     float,
                     "haptics: the controller's mix format is not 32-bit float or 16-bit; not played"
                 );
-                return Ok(());
+                return Err(AUDCLNT_E_UNSUPPORTED_FORMAT.into());
             }
             if rate != RATE {
                 tracing::warn!(
@@ -818,6 +851,31 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            Ok(Opened {
+                client,
+                render,
+                size,
+                channels,
+                float,
+                rate,
+                bits,
+            })
+        }
+    }
+
+    unsafe fn stream(opened: &Opened, name: &str) -> windows::core::Result<()> {
+        let &Opened {
+            ref client,
+            ref render,
+            size,
+            channels,
+            float,
+            rate,
+            bits,
+        } = opened;
+        // SAFETY: COM calls on the started stream; the render buffer is
+        // written only between `GetBuffer` and `ReleaseBuffer`.
+        unsafe {
             // Bluetooth pads leave the ring to this endpoint until it stops.
             struct Playing;
             impl Drop for Playing {
@@ -976,12 +1034,16 @@ mod tests {
             (2u32, "Headset (Wireless Controller)".to_owned()),
             (3u32, "Speakers (DualSense Wireless Controller)".to_owned()),
         ];
-        let picked = player::select_endpoint(candidates, |&id, _| match id {
-            1 => Err("AUDCLNT_E_DEVICE_INVALIDATED"),
-            2 => Ok(2),
-            3 => Ok(4),
-            other => panic!("non-DualSense endpoint {other} should not be probed"),
-        });
+        let picked = player::select_endpoint(
+            candidates,
+            |&id, _| match id {
+                1 => Err("AUDCLNT_E_DEVICE_INVALIDATED"),
+                2 => Ok(2),
+                3 => Ok(4),
+                other => panic!("non-DualSense endpoint {other} should not be probed"),
+            },
+            |&id, _| Ok(id),
+        );
         assert_eq!(
             picked,
             Some((3u32, "Speakers (DualSense Wireless Controller)".to_owned()))
@@ -994,8 +1056,54 @@ mod tests {
                 (11u32, "Headset (DualSense Wireless Controller)".to_owned()),
             ],
             |&id, _| if id == 10 { Err("unavailable") } else { Ok(2) },
+            |&id, _| -> Result<u32, &str> { panic!("endpoint {id} should not be started") },
         );
         assert_eq!(none, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn endpoint_selection_tries_the_next_4ch_endpoint_when_the_first_fails_to_start() {
+        let candidates = vec![
+            (1u32, "Speakers (Wireless Controller)".to_owned()),
+            (2u32, "Speakers (DualSense Wireless Controller)".to_owned()),
+            (3u32, "Headset (DualSense Wireless Controller)".to_owned()),
+        ];
+        let mut started = Vec::new();
+        let picked = player::select_endpoint(
+            candidates,
+            |_, _| Ok::<u16, &str>(4),
+            |&id, _| {
+                started.push(id);
+                if id == 1 {
+                    Err("AUDCLNT_E_DEVICE_INVALIDATED")
+                } else {
+                    Ok(id * 10)
+                }
+            },
+        );
+        assert_eq!(
+            picked,
+            Some((20u32, "Speakers (DualSense Wireless Controller)".to_owned())),
+            "the second 4-channel endpoint plays when the first does not start"
+        );
+        assert_eq!(started, [1, 2], "none is started after one plays");
+
+        // Every 4-channel endpoint failing to start leaves none, each tried once.
+        let mut tried = Vec::new();
+        let none = player::select_endpoint(
+            vec![
+                (5u32, "Speakers (Wireless Controller)".to_owned()),
+                (6u32, "Speakers (DualSense Wireless Controller)".to_owned()),
+            ],
+            |_, _| Ok::<u16, &str>(4),
+            |&id, _| -> Result<u32, &str> {
+                tried.push(id);
+                Err("AUDCLNT_E_DEVICE_IN_USE")
+            },
+        );
+        assert_eq!(none, None);
+        assert_eq!(tried, [5, 6]);
     }
 
     #[cfg(windows)]
