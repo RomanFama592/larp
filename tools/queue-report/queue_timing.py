@@ -5,6 +5,14 @@ import re
 from pathlib import Path
 
 
+def log_encoding(path):
+    """UTF-16 for a log that starts with its byte order mark, as Windows PowerShell writes it; else UTF-8."""
+    with path.open("rb") as src:
+        mark = src.read(2)
+    # Both codecs drop the mark, which would otherwise precede the first timestamp.
+    return "utf-16" if mark in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+
+
 def bins(text):
     # framewaits.rs omits trailing zero bins. The final bin includes all later work.
     values = [float(x) for x in text.split()]
@@ -63,5 +71,5 @@ if __name__ == "__main__":
     parser.add_argument("start", help="UTC, inclusive")
     parser.add_argument("end", help="UTC, exclusive")
     args = parser.parse_args()
-    with args.log.open(encoding="utf-8", errors="replace") as src:
+    with args.log.open(encoding=log_encoding(args.log), errors="replace") as src:
         print(json.dumps(summarize(src, args.start, args.end), indent=2))

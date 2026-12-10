@@ -115,7 +115,9 @@ def _hostname() -> str | None:
 
 # The rest of a path: everything up to the end of the line, a quote, or the next command-line option: a word
 # that starts with "-" or "--" and holds no "/" or "\", so a folder named "-b" inside a path does not end it.
-_PATH_END = r"""(?:[^"'\r\n](?!\s+--?[A-Za-z][^\s\\/=]*(?:[\s=]|$)))*[^"'\r\n]?"""
+# An apostrophe followed by a letter or digit is part of a name (C:\Users\O'Brien, D:\Bob's Games), not a quote.
+_PATH_CHAR = r"""(?:[^"'\r\n]|'(?=\w))"""
+_PATH_END = rf"""(?:{_PATH_CHAR}(?!\s+--?[A-Za-z][^\s\\/=]*(?:[\s=]|$)))*{_PATH_CHAR}?"""
 
 
 def redact(text: str, *, redact_ip: bool = True) -> str:

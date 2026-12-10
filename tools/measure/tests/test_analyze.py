@@ -457,6 +457,22 @@ class AnalyzeTests(unittest.TestCase):
             out = analyze.redact(text)
             self.assertEqual(out, "<USER>", text)
 
+    def test_an_apostrophe_in_a_name_does_not_end_the_path(self):
+        cases = {
+            r"C:\Users\O'Brien\Larp\logs\play.log": "<USER>",
+            "C:/Users/O'Brien/Larp": "<USER>",
+            r"D:\Bob's Games\larp\cache": "<PATH>",
+            "/home/o'brien/larp/cache": "<USER>",
+            # A quote that closes a quoted path still ends it.
+            r"'C:\Users\alice\x' --next": "'<USER>' --next",
+            r"log at 'D:\private\x'.": "log at '<PATH>'.",
+        }
+        for text, want in cases.items():
+            out = analyze.redact(text)
+            self.assertEqual(out, want, text)
+            for part in ("Brien", "brien", "Bob", "Games", "alice", "private"):
+                self.assertNotIn(part, out, text)
+
     def test_absolute_paths_are_redacted_whole(self):
         cases = {
             r"C:\Users\alice\Work\larp\capture.csv": "<USER>",
